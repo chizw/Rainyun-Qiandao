@@ -63,7 +63,7 @@ Rainyun-Qiandao-V2 是一个基于 Selenium 和 ICR（Image Captcha Recognition�
 
 ![Requirements](https://img.shields.io/badge/requirements-Python%203.9%2B%20Chrome-blue.svg?style=flat-square)
 
-- Python 3.9 或更高版本
+- Python 3.9 或更高版本（**GitHub Actions 已改用 3.15**：新版 runner 镜像为 Ubuntu 26.04，官方不再提供 Python 3.9 的构建，本地建议 3.12 及以上）
 - Google Chrome 浏览器
 
 ### 2. 克隆项目
@@ -134,9 +134,9 @@ python rainyun.py
 RAINYUN_USER=your_username
 RAINYUN_PASS=your_password
 DEBUG=false
-HEADLESS=false
+LINUX_MODE=false
 MAX_WORKERS=2
-MAX_RETRIES=1
+MAX_RETRIES=2
 ```
 
 多账户配置：
@@ -149,9 +149,9 @@ RAINYUN_PASS=pass1
 pass2
 pass3
 DEBUG=false
-HEADLESS=false
+LINUX_MODE=false
 MAX_WORKERS=2
-MAX_RETRIES=1
+MAX_RETRIES=2
 ```
 
 ### 使用 GitHub Actions 自动签到
@@ -186,28 +186,52 @@ MAX_RETRIES=1
 | TG_USER_ID | Telegram用户ID | Telegram |
 | PUSH_KEY | Server酱密钥 | Server酱 |
 
-5. 工作流将每天 UTC 4 点（UTC+8 12点）自动运行，也可以手动触发
+5. 工作流将每天北京时间 07:30（UTC 23:30）自动运行，也可以手动触发（手动触发默认不推送通知，可在触发时勾选开启）
 
 ## 配置说明
 
 ### 环境变量
 
+> 表中「默认值」为代码内置默认值；GitHub Actions 工作流会在 `rainyun-sign.yml` 中覆盖部分值。
+
 | 变量名 | 说明 | 默认值 | 必需 |
 |--------|------|--------|------|
 | RAINYUN_USER | 雨云用户名（支持多行，每行一个用户名） | - | ✅ |
 | RAINYUN_PASS | 雨云密码（支持多行，每行一个密码，需与用户名数量匹配） | - | ✅ |
-| HEADLESS | 是否以无头模式运行（true/false） | false | ❌ |
+| MAX_WORKERS | 最大并发线程数 | 3 | ❌ |
+| MAX_RETRIES | 失败账号的最大重试轮数（总尝试次数 = 该值 + 1） | 2 | ❌ |
+| CHECKIN_RETRY_WAIT | 每轮重试前的等待秒数 | 60 | ❌ |
+| MAX_DELAY | 账号错峰启动的随机延时上限（秒，实际在 5 ~ 该值之间随机） | 15 | ❌ |
+| TIMEOUT | 元素等待超时（**毫秒**） | 15000 | ❌ |
+| CHROMEDRIVER_PATH | 指定 ChromeDriver 可执行文件路径；留空则依次尝试 `/usr/local/bin/chromedriver`、`/usr/bin/chromedriver`，都不存在时由 Selenium Manager 自动管理 | - | ❌ |
+| LINUX_MODE | 是否以无头模式运行（true/false） | true | ❌ |
 | DEBUG | 是否启用调试模式（true/false） | false | ❌ |
-| MAX_WORKERS | 最大并发线程数 | 2 | ❌ |
-| MAX_RETRIES | 最大重试次数 | 1 | ❌ |
-| GITHUB_ACTIONS | 在 GitHub Actions 环境中自动设置为 true，用于强制无头模式 | false | ❌ |
 | NOTIFY_ONLY_FAILURE | 仅在有失败账号时推送通知（true/false） | false | ❌ |
+| NOTIFY_ENABLED | 是否推送通知（设为 `false` 可静默运行，主要供手动调试使用） | true | ❌ |
+| CHECKIN_MAX_RETRIES | `MAX_RETRIES` 的旧名称，仅在未设置 `MAX_RETRIES` 时生效 | 2 | ❌ |
 
 ### 关键设置
 
-- 随机延时设置为 5-20 秒，可在代码中调整
-- 超时时间设置为 15 秒，可在代码中修改
-- 验证码识别使用 ICR 模块，支持旋转分析和模板匹配
+- 账号错峰启动：随机延时 5 ~ `MAX_DELAY` 秒（默认 5-15 秒）
+- 元素等待超时：`TIMEOUT` 默认 15000 毫秒（即 15 秒）
+- 页面加载超时：60 秒（避免页面挂起时长时间阻塞）
+- 验证码识别使用 ICR 模块，支持旋转分析和模板匹配；验证码最多尝试 5 次
+- 验证码图片全程内存传递，不写入共享文件，多账号并发互不影响
+
+### 通知机制
+
+为保证「失败一定有通知」且「每轮最多一条」，脚本内通知与工作流兜底通知互斥：
+
+| 场景 | 工作流状态 | 通知来源 |
+|------|-----------|---------|
+| 签到正常结束（无论账号成败） | success | 脚本内汇总通知 |
+| 全部账号失败 | failure | 脚本内汇总通知（已通知，工作流不再补发） |
+| 环境失败（Python/依赖/Chrome 安装）或脚本崩溃 | failure | 工作流兜底通知（纯 curl，不依赖 Python） |
+| 签到成功但通知渠道全部失败 | failure | 工作流兜底通知 |
+
+- 通知内容包含运行时间（北京时间）、触发方式（定时任务/手动触发）、运行日志链接
+- 手动触发工作流时，`notify` 输入默认关闭推送，避免调试干扰每日通知
+- 兜底通知仅在脚本未能成功发出通知时发送；脚本会写入 `.notify_sent` 标记供工作流判断
 
 ## Cookie 缓存功能
 
@@ -244,9 +268,20 @@ MAX_RETRIES=1
 
 ### 重试策略
 
-- 等待所有账户完成后统一重试
-- 每轮重试间隔 5-15 秒随机时间
-- 可配置最大重试次数
+- 等待所有账户完成后统一重试失败账户
+- 每轮重试前等待 `CHECKIN_RETRY_WAIT` 秒（默认 60 秒）
+- 重试轮数由 `MAX_RETRIES` 控制（默认 2，即最多 3 次尝试）
+
+## 测试
+
+项目包含基础回归测试（标准库 `unittest`，不引入额外依赖，**不访问真实网络、不触发真实签到或推送**）：
+
+```bash
+# 在项目根目录执行
+python -m unittest discover -s tests -v
+```
+
+覆盖范围：账号解析与配置校验、签到按钮定位（mock driver）、通知链路返回值、一言服务超时与失败处理、图像加载失败检测、验证码并发安全回归、selenium 模块卸载后的类身份一致性。
 
 ## 常见问题
 
@@ -299,6 +334,21 @@ pip install -r requirements.txt
 - Cookie 缓存
 
 ## 版本历史
+
+### v2.6 (2026-12-06)
+
+- 🐛 修复签到完全失效：runner 镜像升级为 Ubuntu 26.04 后不再提供 Python 3.9 构建；改用 Python 3.15
+- 🐛 修复雨云页面改版后签到按钮定位失效（`no such element`）：改为按可见文本多策略定位，并保留旧路径兜底
+- 🐛 修复失败时可能收不到通知：通知渠道线程异常不再被静默吞掉，通知失败会如实上报并触发工作流兜底通知
+- 🐛 修复多账号并发时验证码图片互相覆盖/删除：验证码图片改为内存传递
+- 🐛 修复并发期间卸载 selenium 模块导致的重复导入，模块导入加锁
+- 🐛 修复验证码处理无上限递归导致运行时长耗尽
+- 🐛 修复账号未配置时使用占位凭据登录、重复用户名结果互相覆盖、Cookie 缓存失败时丢失全部缓存
+- 🐛 修复 `MAX_RETRIES`、`CHROMEDRIVER_PATH` 配置此前未被代码读取
+- 🔒 弱哈希 MD5 改为 SHA-256
+- 🔒 日志中短用户名不再完整暴露
+- ✨ 通知内容补充运行时间、触发方式与运行日志链接；手动触发默认不推送
+- ✨ 工作流增加运行超时（30 分钟）与并发限制
 
 ### v2.5 (2026-02-23)
 

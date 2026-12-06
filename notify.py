@@ -223,7 +223,7 @@ def feishu_bot(title: str, content: str) -> None:
 
     url = f'https://open.feishu.cn/open-apis/bot/v2/hook/{push_config.get("FSKEY")}'
     data = {"msg_type": "text", "content": {"text": f"{title}\n\n{content}"}}
-    response = requests.post(url, data=json.dumps(data)).json()
+    response = requests.post(url, data=json.dumps(data), timeout=15).json()
 
     if response.get("StatusCode") == 0 or response.get("code") == 0:
         print("飞书 推送成功！")
@@ -241,7 +241,7 @@ def go_cqhttp(title: str, content: str) -> None:
     print("go-cqhttp 服务启动")
 
     url = f'{push_config.get("GOBOT_URL")}?access_token={push_config.get("GOBOT_TOKEN")}&{push_config.get("GOBOT_QQ")}&message=标题:{title}\n内容:{content}'
-    response = requests.get(url).json()
+    response = requests.get(url, timeout=15).json()
 
     if response["status"] == "ok":
         print("go-cqhttp 推送成功！")
@@ -264,7 +264,7 @@ def gotify(title: str, content: str) -> None:
         "message": content,
         "priority": push_config.get("GOTIFY_PRIORITY"),
     }
-    response = requests.post(url, data=data).json()
+    response = requests.post(url, data=data, timeout=15).json()
 
     if response.get("id"):
         print("gotify 推送成功！")
@@ -284,7 +284,7 @@ def iGot(title: str, content: str) -> None:
     url = f'https://push.hellyw.com/{push_config.get("IGOT_PUSH_KEY")}'
     data = {"title": title, "content": content}
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
-    response = requests.post(url, data=data, headers=headers).json()
+    response = requests.post(url, data=data, headers=headers, timeout=15).json()
 
     if response["ret"] == 0:
         print("iGot 推送成功！")
@@ -310,12 +310,13 @@ def serverJ(title: str, content: str) -> None:
     else:
         url = f'https://sctapi.ftqq.com/{push_config.get("PUSH_KEY")}.send'
 
-    response = requests.post(url, data=data).json()
+    response = requests.post(url, data=data, timeout=15).json()
 
     if response.get("errno") == 0 or response.get("code") == 0:
         print("serverJ 推送成功！")
     else:
-        print(f'serverJ 推送失败！错误码：{response["message"]}')
+        # 业务失败必须抛出让 send() 感知：否则调用方会误认为已成功通知而跳过兜底
+        raise RuntimeError(f"serverJ 推送失败！错误信息：{response.get('message')}")
 
 
 def pushdeer(title: str, content: str) -> None:
@@ -336,7 +337,7 @@ def pushdeer(title: str, content: str) -> None:
     if push_config.get("DEER_URL"):
         url = push_config.get("DEER_URL")
 
-    response = requests.post(url, data=data).json()
+    response = requests.post(url, data=data, timeout=15).json()
 
     if len(response.get("content").get("result")) > 0:
         print("PushDeer 推送成功！")
@@ -354,7 +355,7 @@ def chat(title: str, content: str) -> None:
     print("chat 服务启动")
     data = "payload=" + json.dumps({"text": title + "\n" + content})
     url = push_config.get("CHAT_URL") + push_config.get("CHAT_TOKEN")
-    response = requests.post(url, data=data)
+    response = requests.post(url, data=data, timeout=15)
 
     if response.status_code == 200:
         print("Chat 推送成功！")
@@ -380,7 +381,7 @@ def pushplus_bot(title: str, content: str) -> None:
     }
     body = json.dumps(data).encode(encoding="utf-8")
     headers = {"Content-Type": "application/json"}
-    response = requests.post(url=url, data=body, headers=headers).json()
+    response = requests.post(url=url, data=body, headers=headers, timeout=15).json()
 
     if response["code"] == 200:
         print("PUSHPLUS 推送成功！")
@@ -388,7 +389,7 @@ def pushplus_bot(title: str, content: str) -> None:
     else:
         url_old = "http://pushplus.hxtrip.com/send"
         headers["Accept"] = "application/json"
-        response = requests.post(url=url_old, data=body, headers=headers).json()
+        response = requests.post(url=url_old, data=body, headers=headers, timeout=15).json()
 
         if response["code"] == 200:
             print("PUSHPLUS(hxtrip) 推送成功！")
@@ -421,7 +422,7 @@ def weplus_bot(title: str, content: str) -> None:
     }
     body = json.dumps(data).encode(encoding="utf-8")
     headers = {"Content-Type": "application/json"}
-    response = requests.post(url=url, data=body, headers=headers).json()
+    response = requests.post(url=url, data=body, headers=headers, timeout=15).json()
 
     if response["code"] == 200:
         print("微加机器人 推送成功！")
@@ -440,7 +441,7 @@ def qmsg_bot(title: str, content: str) -> None:
 
     url = f'https://qmsg.zendee.cn/{push_config.get("QMSG_TYPE")}/{push_config.get("QMSG_KEY")}'
     payload = {"msg": f'{title}\n\n{content.replace("----", "-")}'.encode("utf-8")}
-    response = requests.post(url=url, params=payload).json()
+    response = requests.post(url=url, params=payload, timeout=15).json()
 
     if response["code"] == 0:
         print("qmsg 推送成功！")
@@ -498,7 +499,7 @@ class WeCom:
             "corpid": self.CORPID,
             "corpsecret": self.CORPSECRET,
         }
-        req = requests.post(url, params=values)
+        req = requests.post(url, params=values, timeout=15)
         data = json.loads(req.text)
         return data["access_token"]
 
@@ -514,7 +515,7 @@ class WeCom:
             "safe": "0",
         }
         send_msges = bytes(json.dumps(send_values), "utf-8")
-        respone = requests.post(send_url, send_msges)
+        respone = requests.post(send_url, send_msges, timeout=15)
         respone = respone.json()
         return respone["errmsg"]
 
@@ -540,7 +541,7 @@ class WeCom:
             },
         }
         send_msges = bytes(json.dumps(send_values), "utf-8")
-        respone = requests.post(send_url, send_msges)
+        respone = requests.post(send_url, send_msges, timeout=15)
         respone = respone.json()
         return respone["errmsg"]
 
@@ -607,7 +608,7 @@ def telegram_bot(title: str, content: str) -> None:
         )
         proxies = {"http": proxyStr, "https": proxyStr}
     response = requests.post(
-        url=url, headers=headers, params=payload, proxies=proxies
+        url=url, headers=headers, params=payload, proxies=proxies, timeout=15
     ).json()
 
     if response["ok"]:
@@ -647,7 +648,7 @@ def aibotk(title: str, content: str) -> None:
         }
     body = json.dumps(data).encode(encoding="utf-8")
     headers = {"Content-Type": "application/json"}
-    response = requests.post(url=url, data=body, headers=headers).json()
+    response = requests.post(url=url, data=body, headers=headers, timeout=15).json()
     print(response)
     if response["code"] == 0:
         print("智能微秘书 推送成功！")
@@ -688,10 +689,12 @@ def smtp(title: str, content: str) -> None:
     message["Subject"] = Header(title, "utf-8")
 
     try:
+        # timeout 必设：SMTP 服务器在连接或投递阶段无响应时，
+        # 原实现会无限阻塞，导致 send() 永不返回、脚本无法结束
         smtp_server = (
-            smtplib.SMTP_SSL(push_config.get("SMTP_SERVER"))
+            smtplib.SMTP_SSL(push_config.get("SMTP_SERVER"), timeout=15)
             if push_config.get("SMTP_SSL") == "true"
-            else smtplib.SMTP(push_config.get("SMTP_SERVER"))
+            else smtplib.SMTP(push_config.get("SMTP_SERVER"), timeout=15)
         )
         smtp_server.login(
             push_config.get("SMTP_EMAIL"), push_config.get("SMTP_PASSWORD")
@@ -728,7 +731,7 @@ def pushme(title: str, content: str) -> None:
         "date": push_config.get("date") if push_config.get("date") else "",
         "type": push_config.get("type") if push_config.get("type") else "",
     }
-    response = requests.post(url, data=data)
+    response = requests.post(url, data=data, timeout=15)
 
     if response.status_code == 200 and response.text == "success":
         print("PushMe 推送成功！")
@@ -772,7 +775,7 @@ def chronocat(title: str, content: str) -> None:
                     }
                 ],
             }
-            response = requests.post(url, headers=headers, data=json.dumps(data))
+            response = requests.post(url, headers=headers, data=json.dumps(data), timeout=15)
             if response.status_code == 200:
                 if chat_type == 1:
                     print(f"QQ个人消息:{ids}推送成功！")
@@ -815,7 +818,7 @@ def ntfy(title: str, content: str) -> None:
     }
     
     url = push_config.get("NTFY_URL") + "/" + push_config.get("NTFY_TOPIC")
-    response = requests.post(url, data=data, headers=headers)
+    response = requests.post(url, data=data, headers=headers, timeout=15)
     if response.status_code == 200:  # 使用 response.status_code 进行检查
         print("Ntfy 推送成功！")
     else:
@@ -850,7 +853,7 @@ def parse_string(input_string, value_format_fn=None):
             value = value_format_fn(value) if value_format_fn else value
             json_value = json.loads(value)
             matches[key] = json_value
-        except:
+        except (json.JSONDecodeError, TypeError, ValueError):
             matches[key] = value
     return matches
 
@@ -915,12 +918,14 @@ def custom_notify(title: str, content: str) -> None:
 
 def one() -> str:
     """
-    获取一条一言。
-    :return:
+    获取一条一言。第三方服务不可用时返回空字符串，不阻断通知主流程。
     """
-    url = "https://v1.hitokoto.cn/"
-    res = requests.get(url).json()
-    return res["hitokoto"] + "    ----" + res["from"]
+    try:
+        res = requests.get("https://v1.hitokoto.cn/", timeout=5).json()
+        return res["hitokoto"] + "    ----" + res["from"]
+    except Exception as one_error:
+        print(f"获取一言失败（不影响推送内容）: {one_error}")
+        return ""
 
 
 def add_notify_function():
@@ -989,6 +994,13 @@ def add_notify_function():
 
 
 def send(title: str, content: str, ignore_default_config: bool = False, **kwargs):
+    """发送通知。
+
+    返回三态字符串，供调用方区分语义：
+      "ok"      —— 至少一个渠道投递成功
+      "skipped" —— 命中 SKIP_PUSH_TITLE，运维主动跳过（不是失败，不应触发兜底）
+      "failed"  —— 无可用渠道、内容为空，或所有渠道均投递失败
+    """
     if kwargs:
         global push_config
         if ignore_default_config:
@@ -998,25 +1010,51 @@ def send(title: str, content: str, ignore_default_config: bool = False, **kwargs
 
     if not content:
         print(f"{title} 推送内容为空！")
-        return
+        return "failed"
 
     # 根据标题跳过一些消息推送，环境变量：SKIP_PUSH_TITLE 用回车分隔
     skipTitle = os.getenv("SKIP_PUSH_TITLE")
     if skipTitle:
         if title in re.split("\n", skipTitle):
             print(f"{title} 在SKIP_PUSH_TITLE环境变量内，跳过推送！")
-            return
+            return "skipped"
 
     hitokoto = push_config.get("HITOKOTO")
-    content += "\n\n" + one() if hitokoto != "false" else ""
+    if hitokoto != "false":
+        extra = one()
+        if extra:
+            content += "\n\n" + extra
 
     notify_function = add_notify_function()
+    if not notify_function:
+        print("未配置任何通知渠道，跳过推送")
+        return "failed"
+
+    # 各渠道在线程内执行：线程异常不会传播到主线程，
+    # 必须收集每个渠道的结果并返回，调用方据此判断是否需要兜底通知
+    results = []
+
+    def _run_channel(mode):
+        try:
+            mode(title, content)
+            results.append(True)
+        except Exception as channel_error:
+            # 只输出渠道名与异常类型：requests 异常消息常含完整 URL，
+            # 而 serverJ 的 URL 内嵌 PUSH_KEY、飞书内嵌 FSKEY，直接打印会泄漏凭据
+            print(f"{mode.__name__} 推送异常: {type(channel_error).__name__}")
+            results.append(False)
+
+    # daemon=True：个别渠道（如无 socket 超时的 SMTP）挂死时，不阻塞进程退出
     ts = [
-        threading.Thread(target=mode, args=(title, content), name=mode.__name__)
+        threading.Thread(target=_run_channel, args=(mode,), name=mode.__name__, daemon=True)
         for mode in notify_function
     ]
     [t.start() for t in ts]
-    [t.join() for t in ts]
+    # 设等待上限：避免单个渠道挂死导致 send() 永不返回
+    for t in ts:
+        t.join(timeout=30)
+
+    return "ok" if any(results) else "failed"
 
 
 def main():

@@ -1,5 +1,6 @@
 webdriver-manager==4.0.1
-ddddocr~=1.5.6
 requests~=2.32.4
 selenium~=4.27.1
 opencv-python-headless~=4.12.0.88
+# opencv 的传递依赖：约束上限避免未来 numpy 3.x 的 ABI 不兼容
+numpy>=1.26,<3
