@@ -2,12 +2,24 @@ name: Rainyun 自动签到
 
 on:
   schedule:
-    - cron: '0 2 * * *'  # UTC+8 12点执行
+    - cron: '30 23 * * *'  # UTC 23:30 = 北京时间次日 07:30
   workflow_dispatch:  # 允许手动触发
+    inputs:
+      notify:
+        description: '是否推送通知（手动触发默认关闭，避免与每日通知重复）'
+        type: boolean
+        default: false
+
+# 同一时间只允许一个签到运行：避免两次运行并发时互相覆盖/清理对方的 Cookie 缓存
+concurrency:
+  group: rainyun-signin
+  cancel-in-progress: false
 
 jobs:
   sign-in:
     runs-on: ubuntu-latest
+    # 防止脚本挂起（如外部服务无响应）长时间占用运行额度
+    timeout-minutes: 30
     permissions:
       actions: write  # 允许删除缓存
     steps:
@@ -16,7 +28,14 @@ jobs:
       - name: 设置Python
         uses: actions/setup-python@v4
         with:
-          python-version: '3.9'
+          # 说明：runner 镜像已升级至 Ubuntu 26.04，官方 versions-manifest 中
+          # Python 3.9 最高仅提供到 Ubuntu 24.04 构建，故 3.9 会直接报
+          # "The version '3.9' ... was not found for Ubuntu 26.04"，导致「设置Python」
+          # 步骤失败、后续签到步骤全部 skipped。
+          # 现使用最新稳定版 3.15（manifest 已提供 26.04 x64 构建；本项目的 opencv 为
+          # cp37-abi3 稳定 ABI wheel、selenium/requests/webdriver-manager 均为纯 Python，兼容）。
+          # 若后续新版本出现兼容问题，可直接回退为 '3.13' 或 '3.12'。
+          python-version: '3.15'
       
       - name: 缓存Python依赖
         uses: actions/cache@v3
@@ -46,12 +65,12 @@ jobs:
           
           CHROMEDRIVER_VERSION=""
           
-          JSON_DATA=$(curl -sS "https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json")
+          JSON_DATA=$(curl -sS --connect-timeout 10 --max-time 60 "https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json")
           if [ -n "$JSON_DATA" ]; then
             CHROMEDRIVER_VERSION=$(echo "$JSON_DATA" | jq -r --arg ver "$CHROME_FULL_VERSION" '.versions[] | select(.version == $ver) | .downloads.chromedriver[] | select(.platform == "linux64") | .url' | head -1)
             if [ -n "$CHROMEDRIVER_VERSION" ]; then
               echo "找到匹配的ChromeDriver下载链接"
-              curl -sS -o /tmp/chromedriver.zip "$CHROMEDRIVER_VERSION"
+              curl -sS --connect-timeout 10 --max-time 120 -o /tmp/chromedriver.zip "$CHROMEDRIVER_VERSION"
               unzip -o /tmp/chromedriver.zip -d /tmp/
               sudo mv /tmp/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver 2>/dev/null || sudo mv /tmp/chromedriver /usr/local/bin/chromedriver 2>/dev/null
               sudo chmod +x /usr/local/bin/chromedriver
@@ -61,12 +80,12 @@ jobs:
           
           if [ -z "$CHROMEDRIVER_VERSION" ]; then
             echo "尝试使用里程碑版本查找..."
-            LATEST_VERSION=$(curl -sS "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone.json" | jq -r ".milestones.\"$CHROME_MILESTONE\".version" 2>/dev/null)
+            LATEST_VERSION=$(curl -sS --connect-timeout 10 --max-time 60 "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone.json" | jq -r ".milestones.\"$CHROME_MILESTONE\".version" 2>/dev/null)
             if [ -n "$LATEST_VERSION" ] && [ "$LATEST_VERSION" != "null" ]; then
               echo "里程碑 $CHROME_MILESTONE 最新版本: $LATEST_VERSION"
               DRIVER_URL="https://storage.googleapis.com/chrome-for-testing-public/${LATEST_VERSION}/linux64/chromedriver-linux64.zip"
               echo "下载URL: $DRIVER_URL"
-              curl -sS -o /tmp/chromedriver.zip "$DRIVER_URL"
+              curl -sS --connect-timeout 10 --max-time 120 -o /tmp/chromedriver.zip "$DRIVER_URL"
               unzip -o /tmp/chromedriver.zip -d /tmp/
               sudo mv /tmp/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver
               sudo chmod +x /usr/local/bin/chromedriver
@@ -83,13 +102,6 @@ jobs:
           USER_HASH=$(echo -n "${{ secrets.RAINYUN_USER }}" | sha256sum | cut -c1-16)
           echo "user_hash=$USER_HASH" >> $GITHUB_OUTPUT
 
-      - name: 清理旧Cookie缓存
-        run: |
-          # 列出所有匹配的缓存，删除旧的，只保留最新的
-          gh cache list --key "rainyun-cookies-${{ steps.hash.outputs.user_hash }}-" --json key,id --jq '.[] | .id' | tail -n +2 | xargs -r gh cache delete || true
-        env:
-          GH_TOKEN: ${{ github.token }}
-
       - name: 确保temp目录存在
         run: mkdir -p temp/cookies
 
@@ -103,6 +115,7 @@ jobs:
       
       - name: 执行签到脚本
        # 开启debug查看完整过程
+        id: signin
         run: python rainyun.py
         env:
           # 请在GitHub仓库的Settings > Secrets and variables > Actions中设置这些密钥
@@ -144,19 +157,95 @@ jobs:
           CHROMEDRIVER_PATH: "chromedriver"
           # 最大并发线程数（默认2）
           MAX_WORKERS: "2"
-          # 最大重试次数（默认1）
-          MAX_RETRIES: "1"
+          # 最大重试次数（修复前该值未被代码读取而实际走默认 2；现生效，设 2 保持原有 3 次尝试的行为不变）
+          MAX_RETRIES: "2"
+
+          # 通知上下文：让每次推送能看清是哪一次运行（时间/触发方式/日志链接）
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+          # 定时任务恒为 true；手动触发时由 notify 输入决定（验证可关闭）
+          NOTIFY_ENABLED: ${{ github.event_name == 'schedule' && 'true' || inputs.notify }}
       
       - name: 保存Cookie缓存
+        id: savecookie
         uses: actions/cache/save@v3
         if: always() && hashFiles('temp/cookies/**') != ''
         with:
           path: temp/cookies
           key: rainyun-cookies-${{ steps.hash.outputs.user_hash }}-${{ github.run_id }}
-      
+
+      # 仅在本次缓存已成功保存后才清理旧缓存。
+      # 原实现把清理放在签到之前：若本次运行未能保存新缓存（例如脚本在保存 cookie 前失败），
+      # 旧缓存已被删除，导致下次运行无 cookie 可用、必须重新登录并可能触发验证码。
+      - name: 清理旧Cookie缓存
+        if: always() && steps.savecookie.outcome == 'success'
+        run: |
+          # 列出所有匹配的缓存，删除旧的，只保留最新的
+          gh cache list --key "rainyun-cookies-${{ steps.hash.outputs.user_hash }}-" --json key,id --jq '.[] | .id' | tail -n +2 | xargs -r gh cache delete || true
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - name: 清理临时文件
         run: rm -rf temp
         if: always()  # 即使前面步骤失败也执行清理
+
+      # 兜底失败通知：保证每轮运行最多只发一条通知，与脚本内部通知互斥、不重复。
+      # - 签到脚本正常执行完（success）时，结果汇总已由脚本内部 notify 发出，此处不再发送；
+      # - 失败发生在签到脚本之前（环境/Python 版本/依赖安装）或脚本自身崩溃时，脚本内部的
+      #   notify 不会触发，若无此处兜底用户将收不到任何提示。
+      # 使用纯 shell + curl，不依赖 Python 与第三方库，确保早期失败也能推送。
+      - name: 失败通知
+        if: failure() && steps.signin.outcome != 'success'
+        env:
+          PUSH_KEY: ${{ secrets.PUSH_KEY }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+          NOTIFY_ENABLED: ${{ github.event_name == 'schedule' && 'true' || inputs.notify }}
+        run: |
+          if [ -z "$PUSH_KEY" ]; then
+            echo "未配置 PUSH_KEY，跳过失败通知"
+            exit 0
+          fi
+          if [ "$NOTIFY_ENABLED" = "false" ]; then
+            echo "已按输入关闭通知，跳过失败通知"
+            exit 0
+          fi
+          # 脚本已经发出结果通知（成功或失败汇总）时不再补发，避免一天收到多条
+          if [ -f ".notify_sent" ]; then
+            echo "签到脚本已发出结果通知，跳过兜底通知"
+            exit 0
+          fi
+
+          case "$TRIGGER_EVENT" in
+            schedule) TRIGGER_DESC="定时任务" ;;
+            workflow_dispatch) TRIGGER_DESC="手动触发" ;;
+            *) TRIGGER_DESC="${TRIGGER_EVENT:-未知}" ;;
+          esac
+
+          TITLE="❌ 雨云签到运行失败"
+          DESP="仓库: ${REPO}"$'\n'"时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M') (北京时间)"$'\n'"触发: ${TRIGGER_DESC}"$'\n'"结果: 运行失败，签到可能未执行，请查看日志"$'\n'"链接: ${RUN_URL}"
+
+          # 兼容 Server 酱 Turbo（PUSH_KEY 形如 sctp1234t...）与旧版 token
+          if [[ "$PUSH_KEY" =~ ^sctp([0-9]+)t ]]; then
+            URL="https://${BASH_REMATCH[1]}.push.ft07.com/send/${PUSH_KEY}.send"
+          else
+            URL="https://sctapi.ftqq.com/${PUSH_KEY}.send"
+          fi
+
+          echo "正在发送失败通知到 Server 酱..."
+          # 必须设超时：Server 酱端点接受连接后若不返回响应，
+          # 裸 curl 会一直阻塞到 job 超时，兜底通知无法及时结束
+          RESP=$(curl -s --connect-timeout 10 --max-time 30 -X POST "$URL" \
+            --data-urlencode "title=${TITLE}" \
+            --data-urlencode "desp=${DESP}")
+          echo "推送响应: ${RESP}"
+
+          if echo "$RESP" | grep -qE '"(errno|code)":[[:space:]]*0'; then
+            echo "失败通知发送成功"
+          else
+            echo "失败通知发送失败（不影响工作流结论）"
+          fi
 
   keepalive:
     name: Keepalive Workflow
