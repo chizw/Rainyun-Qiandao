@@ -2,7 +2,15 @@ name: Rainyun 自动签到
 
 on:
   schedule:
-    - cron: '30 23 * * *'  # UTC 23:30 = 北京时间次日 07:30
+    # 背景：GitHub 的 schedule 事件对低活跃/低 star 仓库进入「慢车道」（2026-08-27 起
+    # 全网可观测的分层现象），实测延迟 6~9 小时，且会整次丢弃。本仓库 2026-11-29~12-05
+    # 实测延迟 +7h43m ~ +21h40m，12-03 / 12-06 两次计划点完全无运行记录。
+    # 对策：多时段冗余 + 脚本内「已签到」幂等判断。任一时段命中即完成当日签到，
+    # 重复触发只会被识别为「今日已签到」，不会重复领取，也不会重复推送。
+    # 注意：换分钟数、避开整点均无法脱离慢车道，故不做分钟级调优。
+    - cron: '30 23 * * *'  # UTC 23:30 = 北京次日 07:30（首选）
+    - cron: '30 1 * * *'   # UTC 01:30 = 北京 09:30（补跑一）
+    - cron: '30 3 * * *'   # UTC 03:30 = 北京 11:30（补跑二）
   workflow_dispatch:  # 允许手动触发
     inputs:
       notify:
@@ -16,17 +24,126 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 门禁：单测不过就不执行签到，避免把已知坏的代码推到线上。
+  # 测试失败时单独发一次通知——此时 sign-in 被跳过，其内部兜底通知不会触发。
+  test:
+    name: 单元测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 设置Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+
+      - name: 缓存Python依赖
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-python-test-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-python-
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 运行单元测试
+        run: python -m unittest discover -s tests -v
+
+      - name: 测试失败通知
+        if: failure()
+        env:
+          # 复用主流程的通知渠道，避免只支持 Server 酱时其他渠道用户收不到告警
+          PUSH_PLUS_TOKEN: ${{ secrets.PUSH_PLUS_TOKEN }}
+          PUSH_PLUS_USER: ${{ secrets.PUSH_PLUS_USER }}
+          BARK_PUSH: ${{ secrets.BARK_PUSH }}
+          DD_BOT_SECRET: ${{ secrets.DD_BOT_SECRET }}
+          DD_BOT_TOKEN: ${{ secrets.DD_BOT_TOKEN }}
+          FSKEY: ${{ secrets.FSKEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_USER_ID: ${{ secrets.TG_USER_ID }}
+          PUSH_KEY: ${{ secrets.PUSH_KEY }}
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_SSL: ${{ secrets.SMTP_SSL }}
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_NAME: ${{ secrets.SMTP_NAME }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime, timedelta, timezone
+
+          import notify
+
+          beijing_now = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
+          content = "\n".join([
+              f"仓库: {os.getenv('REPO', '')}",
+              f"时间: {beijing_now} (北京时间)",
+              "结果: 单元测试未通过，本次签到未执行",
+              f"链接: {os.getenv('RUN_URL', '')}",
+          ])
+          result = notify.send("❌ 单元测试失败，签到已暂停", content)
+          print(f"通知结果: {result}")
+          PY
+
   sign-in:
+    needs: test
     runs-on: ubuntu-latest
     # 防止脚本挂起（如外部服务无响应）长时间占用运行额度
     timeout-minutes: 30
     permissions:
       actions: write  # 允许删除缓存
     steps:
-      - uses: actions/checkout@v3
-      
+      - uses: actions/checkout@v7
+
+      # 跨运行去重：缓存里只存最近一次成功签到的日期（北京时间）。
+      # 当日已成功签到则跳过全部耗时步骤，避免多时段重复打开浏览器、反复登录。
+      - name: 生成用户名哈希
+        id: hash
+        run: |
+          USER_HASH=$(echo -n "${{ secrets.RAINYUN_USER }}" | sha256sum | cut -c1-16)
+          echo "user_hash=$USER_HASH" >> $GITHUB_OUTPUT
+
+      - name: 获取今日日期
+        id: today
+        env:
+          TZ: Asia/Shanghai
+        run: echo "date=$(date +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复签到状态缓存
+        uses: actions/cache/restore@v6
+        with:
+          path: temp/checkin-state.txt
+          key: rainyun-state-${{ steps.hash.outputs.user_hash }}-${{ steps.today.outputs.date }}-${{ github.run_id }}
+          restore-keys: |
+            rainyun-state-${{ steps.hash.outputs.user_hash }}-
+
+      - name: 判断今日是否已签到
+        id: state
+        env:
+          TODAY: ${{ steps.today.outputs.date }}
+        run: |
+          mkdir -p temp
+          LAST="$(cat temp/checkin-state.txt 2>/dev/null || true)"
+          if [ "$LAST" = "$TODAY" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "今日（$TODAY）已签到成功，跳过本次执行"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "最近成功签到日期: ${LAST:-无}，本次需要执行"
+          fi
+          # 缓存路径必须存在才能保存；失败时不写入日期，不会被误判为已签到
+          [ -f temp/checkin-state.txt ] || : > temp/checkin-state.txt
+
       - name: 设置Python
-        uses: actions/setup-python@v4
+        if: steps.state.outputs.skip != 'true'
+        uses: actions/setup-python@v7
         with:
           # 说明：runner 镜像已升级至 Ubuntu 26.04，官方 versions-manifest 中
           # Python 3.9 最高仅提供到 Ubuntu 24.04 构建，故 3.9 会直接报
@@ -38,7 +155,8 @@ jobs:
           python-version: '3.15'
       
       - name: 缓存Python依赖
-        uses: actions/cache@v3
+        if: steps.state.outputs.skip != 'true'
+        uses: actions/cache@v6
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-python-${{ hashFiles('**/requirements.txt') }}
@@ -46,6 +164,7 @@ jobs:
             ${{ runner.os }}-python-
       
       - name: 安装依赖
+        if: steps.state.outputs.skip != 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
@@ -54,9 +173,10 @@ jobs:
       # 使用webdriver-manager自动管理ChromeDriver，无需缓存
       
       - name: 安装Chrome和ChromeDriver
+        if: steps.state.outputs.skip != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y google-chrome-stable curl unzip jq
+          sudo apt-get install -y google-chrome-stable curl unzip jq xvfb fonts-wqy-zenhei
           
           CHROME_FULL_VERSION=$(google-chrome --version | grep -oP '\d+\.\d+\.\d+\.\d+')
           CHROME_MILESTONE=$(echo "$CHROME_FULL_VERSION" | cut -d'.' -f1)
@@ -96,17 +216,13 @@ jobs:
             fi
           fi
       
-      - name: 生成用户名哈希
-        id: hash
-        run: |
-          USER_HASH=$(echo -n "${{ secrets.RAINYUN_USER }}" | sha256sum | cut -c1-16)
-          echo "user_hash=$USER_HASH" >> $GITHUB_OUTPUT
-
       - name: 确保temp目录存在
+        if: steps.state.outputs.skip != 'true'
         run: mkdir -p temp/cookies
 
       - name: 恢复Cookie缓存
-        uses: actions/cache/restore@v3
+        if: steps.state.outputs.skip != 'true'
+        uses: actions/cache/restore@v6
         with:
           path: temp/cookies
           key: rainyun-cookies-${{ steps.hash.outputs.user_hash }}-${{ github.run_id }}
@@ -116,7 +232,11 @@ jobs:
       - name: 执行签到脚本
        # 开启debug查看完整过程
         id: signin
-        run: python rainyun.py
+        if: steps.state.outputs.skip != 'true'
+        # 2026-12 起签到需完成 Cap 的 PoW 计算，无头浏览器下该环节无法完成
+        # （点击 Cap 后始终等不到「已领取」、积分不变），故用 Xvfb 提供虚拟
+        # 显示，让 Chrome 以有头模式运行。HEADLESS=false 与 DISPLAY 配合生效。
+        run: xvfb-run -a -s "-screen 0 1280x1024x24" python rainyun.py
         env:
           # 请在GitHub仓库的Settings > Secrets and variables > Actions中设置这些密钥
           RAINYUN_USER: ${{ secrets.RAINYUN_USER }}
@@ -149,8 +269,10 @@ jobs:
           # 7. Server 酱推送 - 可选配置
           PUSH_KEY: ${{ secrets.PUSH_KEY }}  # Server 酱密钥（兼容旧版/Turbo版）
           
-          # 设置无头模式环境变量
-          HEADLESS: "true"
+          # 有头模式：由 xvfb-run 提供 DISPLAY，需显式关闭无头
+          HEADLESS: "false"
+          # 关闭 stealth/指纹注入：注入后 Cap 的 PoW 无法完成，签到停在验证环节
+          CLEAN_BROWSER: "true"
           # 启用调试日志
           DEBUG: "false"
           # 确保使用系统路径中的ChromeDriver
@@ -168,11 +290,21 @@ jobs:
       
       - name: 保存Cookie缓存
         id: savecookie
-        uses: actions/cache/save@v3
+        uses: actions/cache/save@v6
         if: always() && hashFiles('temp/cookies/**') != ''
         with:
           path: temp/cookies
           key: rainyun-cookies-${{ steps.hash.outputs.user_hash }}-${{ github.run_id }}
+
+      # 签到脚本仅在全部账号成功时写入当天日期；失败则保留旧日期，下个时段继续重试
+      - name: 保存签到状态缓存
+        # always()：脚本可能因通知渠道失败以非零退出，但当日签到已成功并写入状态，
+        # 不保存会导致下个时段重复执行浏览器与登录流程
+        if: always() && steps.state.outputs.skip != 'true' && hashFiles('temp/checkin-state.txt') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: temp/checkin-state.txt
+          key: rainyun-state-${{ steps.hash.outputs.user_hash }}-${{ steps.today.outputs.date }}-${{ github.run_id }}
 
       # 仅在本次缓存已成功保存后才清理旧缓存。
       # 原实现把清理放在签到之前：若本次运行未能保存新缓存（例如脚本在保存 cookie 前失败），
@@ -182,6 +314,8 @@ jobs:
         run: |
           # 列出所有匹配的缓存，删除旧的，只保留最新的
           gh cache list --key "rainyun-cookies-${{ steps.hash.outputs.user_hash }}-" --json key,id --jq '.[] | .id' | tail -n +2 | xargs -r gh cache delete || true
+          # 状态缓存同理：只保留最新一条，避免每天多次运行累积条目
+          gh cache list --key "rainyun-state-${{ steps.hash.outputs.user_hash }}-" --json key,id --jq '.[] | .id' | tail -n +2 | xargs -r gh cache delete || true
         env:
           GH_TOKEN: ${{ github.token }}
 
