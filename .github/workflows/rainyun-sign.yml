@@ -2,25 +2,34 @@ name: Rainyun 自动签到
 
 on:
   schedule:
-    # 背景：GitHub 的 schedule 事件对低活跃/低 star 仓库进入「慢车道」（2026-08-27 起
-    # 全网可观测的分层现象），实测延迟 6~9 小时，且会整次丢弃。本仓库 2026-11-29~12-05
-    # 实测延迟 +7h43m ~ +21h40m，12-03 / 12-06 两次计划点完全无运行记录。
-    # 对策：多时段冗余 + 脚本内「已签到」幂等判断。任一时段命中即完成当日签到，
-    # 重复触发只会被识别为「今日已签到」，不会重复领取，也不会重复推送。
-    # 注意：换分钟数、避开整点均无法脱离慢车道，故不做分钟级调优。
-    - cron: '30 23 * * *'  # UTC 23:30 = 北京次日 07:30（首选）
-    - cron: '30 1 * * *'   # UTC 01:30 = 北京 09:30（补跑一）
-    - cron: '30 3 * * *'   # UTC 03:30 = 北京 11:30（补跑二）
+    # 北京时间每天 00:40（UTC 16:40）。只保留单一时段。
+    # 注意：GitHub 对低活跃仓库的 schedule 可能延迟数小时（本仓库曾实测 +7h43m），
+    # 延迟后仍落在同一自然日，不影响当日签到；极端情况下的整次丢弃无冗余时段可补，
+    # 由 Keepalive 与手动触发兜底。
+    - cron: '40 16 * * *'  # UTC 16:40 = 北京次日 00:40
   workflow_dispatch:  # 允许手动触发
     inputs:
       notify:
         description: '是否推送通知（手动触发默认关闭，避免与每日通知重复）'
         type: boolean
         default: false
+      account_index:
+        description: '仅执行第 N 个账号（1 起，留空=全部）。用于先跑通单个账号'
+        type: string
+        required: false
+        default: ''
+
+# 顶层最小权限：CodeQL 的 actions/missing-workflow-permissions 规则要求
+# 工作流声明 permissions；job 级别可在此基础上下发更具体的权限
+permissions:
+  contents: read
 
 # 同一时间只允许一个签到运行：避免两次运行并发时互相覆盖/清理对方的 Cookie 缓存
 concurrency:
-  group: rainyun-signin
+  # 单账号验证使用独立并发组：GitHub 同一组只保留 1 个运行 + 1 个排队，
+  # 新的排队运行会顶掉已有的排队运行。若手动单账号调试与当天定时运行共用一组，
+  # 手动触发的排队可能把待跑的定时运行挤掉，导致当天漏签。
+  group: rainyun-signin-${{ (github.event_name == 'workflow_dispatch' && inputs.account_index != '' && inputs.account_index != '0') && format('acc{0}', inputs.account_index) || 'main' }}
   cancel-in-progress: false
 
 jobs:
@@ -96,14 +105,17 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     # 防止脚本挂起（如外部服务无响应）长时间占用运行额度
-    timeout-minutes: 30
+    # 最坏情况（6 个账号全部卡在 Cap 且各重试 3 次）约需 28 分钟，
+    # 留出余量避免被强杀时来不及发送兜底通知
+    timeout-minutes: 45
     permissions:
+      contents: read
       actions: write  # 允许删除缓存
     steps:
       - uses: actions/checkout@v7
 
       # 跨运行去重：缓存里只存最近一次成功签到的日期（北京时间）。
-      # 当日已成功签到则跳过全部耗时步骤，避免多时段重复打开浏览器、反复登录。
+      # 当日已成功签到则跳过全部耗时步骤，避免重复触发时反复打开浏览器、登录。
       - name: 生成用户名哈希
         id: hash
         run: |
@@ -128,10 +140,16 @@ jobs:
         id: state
         env:
           TODAY: ${{ steps.today.outputs.date }}
+          ACCOUNT_INDEX: ${{ inputs.account_index }}
         run: |
           mkdir -p temp
           LAST="$(cat temp/checkin-state.txt 2>/dev/null || true)"
-          if [ "$LAST" = "$TODAY" ]; then
+          # 单账号验证模式不参与去重：它只跑 1 个账号、且成功后不写全局状态，
+          # 若今天全量已成功仍应允许单独验证某个账号，否则手动调试永远被跳过
+          if [ -n "${ACCOUNT_INDEX:-}" ] && [ "${ACCOUNT_INDEX}" != "0" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "单账号验证模式（index=${ACCOUNT_INDEX}），跳过去重判断"
+          elif [ "$LAST" = "$TODAY" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "今日（$TODAY）已签到成功，跳过本次执行"
           else
@@ -281,6 +299,8 @@ jobs:
           MAX_WORKERS: "2"
           # 最大重试次数（修复前该值未被代码读取而实际走默认 2；现生效，设 2 保持原有 3 次尝试的行为不变）
           MAX_RETRIES: "2"
+          # 仅执行第 N 个账号（1 起，留空=全部）。手动触发时可填 1 先跑通单账号
+          CHECKIN_ACCOUNT_INDEX: ${{ inputs.account_index }}
 
           # 通知上下文：让每次推送能看清是哪一次运行（时间/触发方式/日志链接）
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -332,13 +352,18 @@ jobs:
         if: failure() && steps.signin.outcome != 'success'
         env:
           PUSH_KEY: ${{ secrets.PUSH_KEY }}
+          BARK_PUSH: ${{ secrets.BARK_PUSH }}
+          FSKEY: ${{ secrets.FSKEY }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TRIGGER_EVENT: ${{ github.event_name }}
           NOTIFY_ENABLED: ${{ github.event_name == 'schedule' && 'true' || inputs.notify }}
         run: |
-          if [ -z "$PUSH_KEY" ]; then
-            echo "未配置 PUSH_KEY，跳过失败通知"
+          # 原实现只认 PUSH_KEY（Server 酱），导致只用 Bark/飞书的用户
+          # 在「签到脚本根本没启动」这类环境失败时完全收不到告警。
+          # 现支持三种纯 curl 渠道，任一配置成功即算送达。
+          if [ -z "$PUSH_KEY" ] && [ -z "$BARK_PUSH" ] && [ -z "$FSKEY" ]; then
+            echo "未配置任何兜底通知渠道（PUSH_KEY / BARK_PUSH / FSKEY），跳过失败通知"
             exit 0
           fi
           if [ "$NOTIFY_ENABLED" = "false" ]; then
@@ -360,25 +385,64 @@ jobs:
           TITLE="❌ 雨云签到运行失败"
           DESP="仓库: ${REPO}"$'\n'"时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M') (北京时间)"$'\n'"触发: ${TRIGGER_DESC}"$'\n'"结果: 运行失败，签到可能未执行，请查看日志"$'\n'"链接: ${RUN_URL}"
 
-          # 兼容 Server 酱 Turbo（PUSH_KEY 形如 sctp1234t...）与旧版 token
-          if [[ "$PUSH_KEY" =~ ^sctp([0-9]+)t ]]; then
-            URL="https://${BASH_REMATCH[1]}.push.ft07.com/send/${PUSH_KEY}.send"
-          else
-            URL="https://sctapi.ftqq.com/${PUSH_KEY}.send"
+          SENT=0
+
+          # ---- Server 酱（兼容 Turbo 前缀 sctpNNNNt 与旧版 token）----
+          if [ -n "$PUSH_KEY" ]; then
+            if [[ "$PUSH_KEY" =~ ^sctp([0-9]+)t ]]; then
+              URL="https://${BASH_REMATCH[1]}.push.ft07.com/send/${PUSH_KEY}.send"
+            else
+              URL="https://sctapi.ftqq.com/${PUSH_KEY}.send"
+            fi
+            echo "正在发送失败通知到 Server 酱..."
+            # 必须设超时：端点接受连接后若不返回响应，裸 curl 会阻塞到 job 超时
+            RESP=$(curl -s --connect-timeout 10 --max-time 30 -X POST "$URL" \
+              --data-urlencode "title=${TITLE}" \
+              --data-urlencode "desp=${DESP}") || RESP=""
+            if echo "$RESP" | grep -qE '"(errno|code)":[[:space:]]*0'; then
+              SENT=1
+            else
+              echo "Server 酱推送失败: ${RESP:0:120}"
+            fi
           fi
 
-          echo "正在发送失败通知到 Server 酱..."
-          # 必须设超时：Server 酱端点接受连接后若不返回响应，
-          # 裸 curl 会一直阻塞到 job 超时，兜底通知无法及时结束
-          RESP=$(curl -s --connect-timeout 10 --max-time 30 -X POST "$URL" \
-            --data-urlencode "title=${TITLE}" \
-            --data-urlencode "desp=${DESP}")
-          echo "推送响应: ${RESP}"
+          # ---- Bark（支持完整 URL 或仅 device key）----
+          if [ -n "$BARK_PUSH" ]; then
+            BARK_URL="$BARK_PUSH"
+            case "$BARK_URL" in
+              http*) ;;
+              *) BARK_URL="https://api.day.app/${BARK_PUSH}" ;;
+            esac
+            echo "正在发送失败通知到 Bark..."
+            PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" \
+              '{title:$t, body:$b, group:"雨云签到"}')
+            if curl -s --connect-timeout 10 --max-time 30 -X POST "$BARK_URL" \
+                 -H 'Content-Type: application/json' -d "$PAYLOAD" | grep -q '"code":200'; then
+              SENT=1
+            else
+              echo "Bark 推送失败"
+            fi
+          fi
 
-          if echo "$RESP" | grep -qE '"(errno|code)":[[:space:]]*0'; then
-            echo "失败通知发送成功"
+          # ---- 飞书自定义机器人 ----
+          if [ -n "$FSKEY" ]; then
+            echo "正在发送失败通知到飞书..."
+            PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" \
+              '{msg_type:"text", content:{text:($t + "\n" + $b)}}')
+            if curl -s --connect-timeout 10 --max-time 30 -X POST \
+                 "https://open.feishu.cn/open-apis/bot/v2/hook/${FSKEY}" \
+                 -H 'Content-Type: application/json' -d "$PAYLOAD" \
+                 | grep -qE '"(StatusCode|code)":[[:space:]]*0'; then
+              SENT=1
+            else
+              echo "飞书推送失败"
+            fi
+          fi
+
+          if [ "$SENT" -eq 1 ]; then
+            echo "失败通知已至少送达一个渠道"
           else
-            echo "失败通知发送失败（不影响工作流结论）"
+            echo "所有兜底通知渠道均发送失败（不影响工作流结论）"
           fi
 
   keepalive:
@@ -387,6 +451,7 @@ jobs:
     needs: sign-in
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       actions: write
     steps:
       - uses: liskin/gh-workflow-keepalive@v1

@@ -1,0 +1,122 @@
+name: Keepalive
+
+# 目的：避免 GitHub 因「仓库连续 60 天无提交活动」禁用 scheduled workflow。
+#
+# 判定依据是仓库的提交活动，workflow 自身的运行记录不算数，因此必须真的产生提交。
+# 频率设计：每月 1 日与 15 日各一次。GitHub 的阈值是连续 60 天无提交，
+# 该频率下 60 天内会命中 4 次，即使连续失败 3 次仍有余量，且不会给提交历史
+# 带来过多噪音（每周一次对 60 天窗口而言过于频繁）。
+# 失败会立即推送告警（见最后一步），确保不会静默失效。
+#
+# 说明：签到 workflow 内的 Keepalive Workflow job（liskin/gh-workflow-keepalive）
+# 只能"重新启用"已禁用的 workflow，前提是它自身能被触发；而它由同一个 schedule
+# 驱动，存在循环依赖，因此不能作为唯一手段，必须由本 workflow 的真实提交兜底。
+
+on:
+  schedule:
+    # 每月 1 日、15 日 UTC 00:00 = 北京时间 08:00
+    - cron: '0 0 1,15 * *'
+  workflow_dispatch:
+
+# 顶层最小权限；job 内需要写权限才能推送保活提交
+permissions:
+  contents: read
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    name: Keepalive Commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          # 必须是完整历史（或足够深）：去重要靠 git log --grep 查找最近的保活提交，
+          # fetch-depth: 1 只能看到最新一个提交，若其后又有普通提交则找不到，
+          # 重跑会重复生成保活提交
+          fetch-depth: 0
+
+      - name: 产生空提交
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 最近 7 天内已有保活提交则跳过，避免手动重跑时堆积
+          LAST_TS="$(git log -1 --format=%ct --grep='chore: keepalive' 2>/dev/null || true)"
+          NOW_TS="$(date +%s)"
+          if [ -n "${LAST_TS:-}" ]; then
+            DAYS=$(( (NOW_TS - LAST_TS) / 86400 ))
+            if [ "$DAYS" -lt 7 ]; then
+              echo "最近 ${DAYS} 天前已有保活提交，跳过"
+              exit 0
+            fi
+          fi
+
+          git commit --allow-empty -m "chore: keepalive（防止 60 天不活跃导致定时任务被禁用）"
+          git push
+
+      # 保活失败必须告警：否则 60 天后所有 schedule 会被静默禁用，签到彻底停摆
+      # 保活失败必须告警，否则 60 天后所有 schedule 会被静默禁用。
+      # 与签到 workflow 的兜底通知保持一致：支持 Server 酱（含 Turbo 前缀）、Bark、飞书，
+      # 任一渠道送达即视为告警成功；只在全部缺失/失败时才算未告警。
+      - name: 失败通知
+        if: failure()
+        env:
+          PUSH_KEY: ${{ secrets.PUSH_KEY }}
+          BARK_PUSH: ${{ secrets.BARK_PUSH }}
+          FSKEY: ${{ secrets.FSKEY }}
+        run: |
+          TITLE="⚠️ 仓库保活失败"
+          DESP="保活提交未能推送。若持续失败，60 天后 GitHub 会禁用定时签到，请检查 workflow 权限或分支保护设置。"
+          SENT=0
+
+          if [ -n "${PUSH_KEY:-}" ]; then
+            if [[ "$PUSH_KEY" =~ ^sctp([0-9]+)t ]]; then
+              URL="https://${BASH_REMATCH[1]}.push.ft07.com/send/${PUSH_KEY}.send"
+            else
+              URL="https://sctapi.ftqq.com/${PUSH_KEY}.send"
+            fi
+            if curl -s --connect-timeout 10 --max-time 30 -X POST "$URL" \
+                 --data-urlencode "title=${TITLE}" \
+                 --data-urlencode "desp=${DESP}" \
+                 | grep -qE '"(errno|code)":[[:space:]]*0'; then
+              SENT=1
+            fi
+          fi
+
+          if [ -n "${BARK_PUSH:-}" ]; then
+            BARK_URL="$BARK_PUSH"
+            case "$BARK_URL" in
+              http*) ;;
+              *) BARK_URL="https://api.day.app/${BARK_PUSH}" ;;
+            esac
+            PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" '{title:$t, body:$b, group:"雨云签到"}')
+            if curl -s --connect-timeout 10 --max-time 30 -X POST "$BARK_URL" \
+                 -H 'Content-Type: application/json' -d "$PAYLOAD" | grep -q '"code":200'; then
+              SENT=1
+            fi
+          fi
+
+          if [ -n "${FSKEY:-}" ]; then
+            PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" '{msg_type:"text", content:{text:($t + "\n" + $b)}}')
+            if curl -s --connect-timeout 10 --max-time 30 -X POST \
+                 "https://open.feishu.cn/open-apis/bot/v2/hook/${FSKEY}" \
+                 -H 'Content-Type: application/json' -d "$PAYLOAD" \
+                 | grep -qE '"(StatusCode|code)":[[:space:]]*0'; then
+              SENT=1
+            fi
+          fi
+
+          if [ "$SENT" -eq 1 ]; then
+            echo "保活失败告警已送达"
+          else
+            echo "未配置可用告警渠道或全部发送失败"
+          fi
+

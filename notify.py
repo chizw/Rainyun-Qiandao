@@ -297,8 +297,10 @@ def serverJ(title: str, content: str) -> None:
     通过 serverJ 推送消息。
     """
     if not push_config.get("PUSH_KEY"):
-        print("serverJ 服务的 PUSH_KEY 未设置!!\n取消推送")
-        return
+        # 配置缺失属于契约被破坏：add_notify_function 只会收进已配置的渠道，
+        # 若仍被调用说明调用方式有误。必须抛出，让 send() 计为失败，
+        # 否则「实际什么都没发」会被误判为已成功通知，进而跳过兜底通知。
+        raise ValueError("serverJ 服务的 PUSH_KEY 未设置")
     print("serverJ 服务启动")
 
     data = {"text": title, "desp": content.replace("\n", "\n\n")}
@@ -310,13 +312,23 @@ def serverJ(title: str, content: str) -> None:
     else:
         url = f'https://sctapi.ftqq.com/{push_config.get("PUSH_KEY")}.send'
 
-    response = requests.post(url, data=data, timeout=15).json()
+    resp = requests.post(url, data=data, timeout=15)
+
+    try:
+        response = resp.json()
+    except ValueError:
+        # 网关错误或限流页可能返回 HTML，此时 .json() 会抛 JSONDecodeError。
+        # 只输出状态码与脱敏片段：URL 内嵌 PUSH_KEY，绝不能打印
+        snippet = re.sub(r"[A-Za-z0-9_\-]{16,}", "***", (resp.text or "")[:80])
+        raise RuntimeError(
+            f"serverJ 响应非 JSON（HTTP {resp.status_code}）：{snippet}")
 
     if response.get("errno") == 0 or response.get("code") == 0:
         print("serverJ 推送成功！")
     else:
         # 业务失败必须抛出让 send() 感知：否则调用方会误认为已成功通知而跳过兜底
-        raise RuntimeError(f"serverJ 推送失败！错误信息：{response.get('message')}")
+        raise RuntimeError(
+            f"serverJ 推送失败！HTTP {resp.status_code} 错误信息：{response.get('message')}")
 
 
 def pushdeer(title: str, content: str) -> None:
@@ -1050,9 +1062,11 @@ def send(title: str, content: str, ignore_default_config: bool = False, **kwargs
         for mode in notify_function
     ]
     [t.start() for t in ts]
-    # 设等待上限：避免单个渠道挂死导致 send() 永不返回
+    # 整体截止时间 30 秒：串行 join(timeout=30) 会让多个挂死渠道的等待累加
+    # （N 个渠道即 N×30 秒），改为共享同一个截止点，通知阶段最多阻塞 30 秒
+    deadline = time.time() + 30
     for t in ts:
-        t.join(timeout=30)
+        t.join(timeout=max(0.0, deadline - time.time()))
 
     return "ok" if any(results) else "failed"
 

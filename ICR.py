@@ -844,6 +844,8 @@ def find_part_positions(bg_img, sprite_img, match_method='template'):
 
 
 if __name__ == "__main__":
+    # 仅用于本地调试：生产路径由 rainyun.process_captcha 调用，
+    # 全程以内存字节传递，不依赖 temp/ 下的示例图片
     # 使用示例图片路径
     bg = "temp/captcha.jpg"
     sprite = "temp/sprite.jpg"
